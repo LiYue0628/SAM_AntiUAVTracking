@@ -17,6 +17,8 @@
 | 2026-11-28 | 512 × 512 正式微调（2000 步，26 分钟）；验证集候选 F1 0.42 → 0.64；ID 断裂归因发现约 90% 为重复轨迹；实现关联修复，验证集 HOTA 23.2 → 44.8 |
 | 2026-11-30 | 完成消融实验；整理 README 并上传当前版本 |
 | 2026-12-01 | 最终配置的测试集全长评测：HOTA 16.5 → 41.8，IDSW 36264 → 2623 |
+| 2026-12-02 | 第二轮改进：框回归头（训练 3000 步，23 分钟）、卡尔曼运动模型 + 放宽删轨、按观测吻合度合并；逐项消融 |
+| 2026-12-03 | 三项组合的验证集复核：HOTA 44.8 → 51.4，IDF1 54.8 → 65.7（尚未在测试集上评测，未推送） |
 
 ## 环境与数据
 
@@ -102,6 +104,36 @@
 
 全自动的最终配置在 20 个序列中有 18 个 HOTA 超过首帧框提示基线，但 AssA 只在 9 个序列上超过。剩余的 2635 次 ID 断裂中，记忆预测漂移占 32%，轨迹因长时间漏检被删除占 32%，合并时保留了错误的轨迹占 20%。漏检中 82% 是定位不准（候选存在，但与 GT 的框 IoU 在 0.1–0.5 之间）。
 
+## 第二轮改进（2026-12-02 至 12-03，验证集 10 个序列 × 前 300 帧）
+
+以上一轮最终配置为对照组，三项改进各自单独加入做消融，最后再组合复核。三项都用开关控制：
+
+- **框回归头**（`box_head.py`、`train_box_head.py`、`run_discovery.py --box-head`）。定位误差分析显示，定位差的框（与 GT 的 IoU 在 0.1–0.5 之间）没有系统性偏差：宽高比中位数约 1.2，p10 到 p90 为 0.7–1.8，中心偏移两侧对称。所以全局校准无效，需要逐框回归。根源是掩码输出只有 1/4 分辨率（128 × 128），每格约 5 个原图像素，而目标只有约 12 px。
+  - 回归头的输入：在 stride 4 和 stride 8 的图像特征上、以及候选自身的掩码 logits 上，以掩码框外扩 2 倍做 RoIAlign（7 × 7），再拼接候选的掩码 token。
+  - 输出：相对掩码框的 (dx, dy, log w, log h)，共 1.03M 参数。SAM 全部冻结。
+  - 训练：GIoU + 按尺寸归一化的 L1 损失，3000 步，23 分钟，峰值显存 0.8 GB。
+  - 作用范围：只修正输出框，掩码和关联逻辑不变。
+- **卡尔曼运动模型**（`--fix kf --max-misses 30`）。每条轨迹维护一个匀速卡尔曼滤波，状态为 (cx, cy, w, h, vx, vy)。
+  - 漂移抑制：SAM 记忆预测与卡尔曼预测的中心相距超过 2 倍目标尺寸时，这一帧不信任记忆预测。
+  - 漏检后重关联：未分配的轨迹和观测再按卡尔曼预测中心做一次匈牙利匹配。门限为 2 倍尺寸，随丢失时间放宽，尺寸比限制在 0.5–2。
+  - 放宽删轨：轨迹连续 8 帧未匹配后停止记忆预测，只保留卡尔曼状态，30 帧后才删除。
+- **按观测合并**（`--fix merge_obs`）。两条重复轨迹合并时，保留当前帧预测与观测掩码 IoU 更高的那条，而不再一律保留更早出生的那条。
+
+| 配置 | HOTA | DetA | AssA | LocA | IDF1 | MOTA | 召回率 | 精确率 | ID 断裂 |
+|---|---|---|---|---|---|---|---|---|---|
+| 上一轮最终配置（对照组） | 44.8 | 50.0 | 41.1 | 74.3 | 54.8 | 50.5 | 69.6% | 79.3% | 778 |
+| + merge_obs | 45.7 | 50.1 | 42.7 | 74.3 | 55.4 | 50.6 | 69.6% | 79.3% | 745 |
+| + kf，删轨放宽到 30 帧 | 50.4 | 49.9 | **51.7** | 74.3 | 64.1 | 50.7 | 69.6% | 79.1% | **494** |
+| + 框回归头 | 46.5 | **52.6** | 41.9 | **75.5** | 58.0 | 59.2 | 74.0% | **84.4%** | 922 |
+| **三项组合** | **51.4** | 52.5 | 50.9 | **75.5** | **65.7** | **59.4** | **74.1%** | 84.2% | 715 |
+
+组合配置在 10 个序列上的 HOTA 全部高于对照组。指标文件在 `experiments/sam21_tiny/results/val_r2_*`，回归头权重在 `experiments/sam21_tiny/weights/box_head_20261202.pt`。
+
+```powershell
+python experiments/sam21_tiny/train_box_head.py --decoder experiments\sam21_tiny\weights\ft512_decoder_20261128.pt --out experiments\sam21_tiny\outputs\boxhead_v1
+pwsh -File experiments/sam21_tiny/run_val_round2.ps1 combined --decoder experiments\sam21_tiny\weights\ft512_decoder_20261128.pt --box-head experiments\sam21_tiny\weights\box_head_20261202.pt --fix dedup stage2 suppress merge_obs age kf --max-misses 30
+```
+
 ## 复现
 
 ```powershell
@@ -125,8 +157,9 @@ pwsh -File experiments/sam21_tiny/run_val_fix.ps1
 ```
 experiments/sam21_tiny/
   run_baseline.py         首帧框提示基线
-  run_discovery.py        自动发现 + 记忆关联跟踪（--decoder / --fix / --diagnostics）
+  run_discovery.py        自动发现 + 记忆关联跟踪（--decoder / --box-head / --fix / --max-misses / --diagnostics）
   finetune_decoder.py     单帧候选分割微调
+  box_head.py, train_box_head.py   框回归头及其训练
   eval_candidates.py      候选检测 P/R/F1
   evaluate.py, evaluate_discovery.py   TrackEval 评测
   analyze_id_breaks.py    ID 断裂归因

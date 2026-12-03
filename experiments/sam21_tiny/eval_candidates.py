@@ -31,6 +31,8 @@ def main():
     parser.add_argument("--grid", type=int, default=48)
     parser.add_argument("--every", type=int, default=25, help="frame stride within each sequence")
     parser.add_argument("--floor", type=float, default=.1)
+    parser.add_argument("--box-head", type=Path, nargs="*", default=[],
+                        help="box_head.py checkpoints; each is evaluated with the last --decoder")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = True
     model = build_sam2_video_predictor(
@@ -39,12 +41,17 @@ def main():
     axis = (torch.arange(args.grid, device=model.device)+.5) * (model.image_size/args.grid)
     y, x = torch.meshgrid(axis, axis, indexing="ij")
     grid = torch.stack((x.flatten(), y.flatten()), dim=1)
-    configs = [("pretrained", None, None, "iou")]
+    configs = [("pretrained", None, None, "iou", None)]
     for path in args.decoder:
         decoder, prompt = load_detection_heads(model, path)
-        configs += [(f"{path.parent.name}/{path.stem}", decoder, prompt, mode) for mode in ("iou", "iou_obj")]
-    counts = {(name, mode, t): [0, 0, 0] for name, _, _, mode in configs for t in THRESHOLDS}
-    seconds = {(name, mode): 0. for name, _, _, mode in configs}
+        configs += [(f"{path.parent.name}/{path.stem}", decoder, prompt, mode, None) for mode in ("iou", "iou_obj")]
+    if args.box_head:
+        from box_head import load_box_head
+        for path in args.box_head:
+            configs.append((f"{configs[-1][0]}+{path.parent.name}/{path.stem}", configs[-1][1], configs[-1][2],
+                            "iou_obj", load_box_head(path, model.device)))
+    counts = {(name, mode, t): [0, 0, 0] for name, _, _, mode, _ in configs for t in THRESHOLDS}
+    seconds = {(name, mode): 0. for name, _, _, mode, _ in configs}
     frames_used = 0
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
         for label in sorted((args.data / "TrainLabels").glob("*.txt")):
@@ -56,14 +63,17 @@ def main():
                 image = frames[index][None].to(device=model.device, dtype=torch.float32)
                 _, *features = model._prepare_backbone_features(model.forward_image(image))
                 frames_used += 1
-                for name, decoder, prompt, mode in configs:
+                for name, decoder, prompt, mode, head in configs:
                     torch.cuda.synchronize()
                     started = time.perf_counter()
-                    masks, scores = decode_detections(model, features[0], features[2], grid, args.floor,
-                                                      decoder, mode, prompt, return_scores=True)
+                    out = decode_detections(model, features[0], features[2], grid, args.floor,
+                                            decoder, mode, prompt, return_scores=True, box_head=head)
+                    masks, scores = out[:2]
                     torch.cuda.synchronize()
                     seconds[name, mode] += time.perf_counter() - started
                     boxes = mask_boxes(masks[:, None].float()-.5) if len(masks) else []
+                    if head is not None and len(masks):
+                        boxes = [(1, x0, y0, x1-x0, y1-y0) for x0, y0, x1, y1 in out[2].cpu().tolist()]
                     pred = [(0, bx*sx, by*sy, bw*sx, bh*sy) for _, bx, by, bw, bh in boxes]
                     scores = scores.float().cpu().numpy()
                     for t in THRESHOLDS:

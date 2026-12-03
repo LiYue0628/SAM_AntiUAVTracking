@@ -23,13 +23,14 @@ MAX_MISSES = 8
 @dataclass
 class Track:
     last_seen: int
+    kf: object = None
     outputs: dict = field(default_factory=lambda: {
         "cond_frame_outputs": {}, "non_cond_frame_outputs": {},
     })
 
 
 def decode_detections(model, vision, sizes, grid, quality, decoder=None, score_mode="iou",
-                      prompt_encoder=None, return_scores=False):
+                      prompt_encoder=None, return_scores=False, box_head=None):
     """Run SAM's image-mask decoder on a uniform grid of foreground prompts."""
     image_size = model.image_size
     min_side, max_side = image_size//128, image_size//8
@@ -39,12 +40,12 @@ def decode_detections(model, vision, sizes, grid, quality, decoder=None, score_m
     decoder = decoder or model.sam_mask_decoder
     prompt_encoder = prompt_encoder or model.sam_prompt_encoder
     image_pe = prompt_encoder.get_dense_pe()
-    candidate_logits, candidate_scores = [], []
+    candidate_logits, candidate_scores, candidate_tokens = [], [], []
     for points in grid.split(point_batch):
         labels = torch.ones((len(points), 1), dtype=torch.int, device=grid.device)
         sparse, dense = prompt_encoder(points=(points[:, None], labels), boxes=None,
                                                   masks=None)
-        masks, scores, _, objectness = decoder(
+        masks, scores, tokens, objectness = decoder(
             image_embeddings=image_embedding, image_pe=image_pe,
             sparse_prompt_embeddings=sparse, dense_prompt_embeddings=dense,
             multimask_output=True, repeat_image=True, high_res_features=maps[:-1],
@@ -61,29 +62,43 @@ def decode_detections(model, vision, sizes, grid, quality, decoder=None, score_m
                 (width <= max_side//4+2) & (height <= max_side//4+2))
         candidate_logits.append(masks[keep])
         candidate_scores.append(scores[keep])
+        if box_head is not None:
+            candidate_tokens.append(tokens[keep])
+    def result(masks, scores, boxes):
+        out = (masks,) + ((scores,) if return_scores else ()) + ((boxes,) if box_head is not None else ())
+        return out if len(out) > 1 else masks
+
     logits = torch.cat(candidate_logits)
     if not len(logits):
         empty = torch.empty((0, image_size, image_size), dtype=torch.bool, device=grid.device)
-        return (empty, torch.empty(0, device=grid.device)) if return_scores else empty
+        return result(empty, torch.empty(0, device=grid.device), torch.empty((0, 4), device=grid.device))
     scores = torch.cat(candidate_scores)
+    all_tokens = torch.cat(candidate_tokens) if box_head is not None else None
     # Upsample in chunks: with a low quality floor there can be thousands of candidates,
     # and a single float32 interpolation would exhaust GPU memory.
-    kept_masks, kept_scores = [], []
-    for chunk, chunk_scores in zip(logits.split(256), scores.split(256)):
+    kept_masks, kept_scores, kept_index = [], [], []
+    for start, (chunk, chunk_scores) in enumerate(zip(logits.split(256), scores.split(256))):
         masks = F.interpolate(chunk[:, None].float(), (image_size, image_size),
                               mode="bilinear", align_corners=False)[:, 0] > 0
         width, height = masks.any(dim=1).sum(dim=1), masks.any(dim=2).sum(dim=1)
         keep = (width >= min_side) & (height >= min_side) & (width <= max_side) & (height <= max_side)
         kept_masks.append(masks[keep])
         kept_scores.append(chunk_scores[keep])
-    masks, scores = torch.cat(kept_masks), torch.cat(kept_scores)
+        kept_index.append(keep.nonzero()[:, 0] + 256*start)
+    masks, scores, index = torch.cat(kept_masks), torch.cat(kept_scores), torch.cat(kept_index)
     if not len(masks):
-        return (masks, scores) if return_scores else masks
+        return result(masks, scores, torch.empty((0, 4), device=grid.device))
     x, y = masks.any(dim=1).int(), masks.any(dim=2).int()
     boxes = torch.stack((x.argmax(1), y.argmax(1), image_size - x.flip([1]).argmax(1),
                          image_size - y.flip([1]).argmax(1)), dim=1)
     kept = nms(boxes.float(), scores.float(), iou_threshold=.5)
-    return (masks[kept], scores[kept]) if return_scores else masks[kept]
+    refined = None
+    if box_head is not None:
+        # Sub-pixel box refinement of the surviving candidates (box_head.py); masks unchanged.
+        source = index[kept]
+        refined = box_head(maps[0], maps[1], logits[source], all_tokens[source],
+                           boxes[kept].float(), image_size).float()
+    return result(masks[kept], scores[kept], refined)
 
 
 def load_detection_heads(model, path):
@@ -101,11 +116,56 @@ def load_detection_heads(model, path):
     return decoder, prompt
 
 
-FIXES = ("dedup", "stage2", "suppress", "merge", "age")
+FIXES = ("dedup", "stage2", "suppress", "merge", "age", "merge_obs", "kf")
 DEDUP_IOMIN = .5      # observation vs higher-scored observation: same target
 OVERLAP_IOMIN = .3    # observation vs a live track's prediction: belongs to that track
 MERGE_IOU = .5        # two live tracks predicting the same mask: duplicates
 AGE_BONUS = .1        # Hungarian tie-break towards older tracks (saturates at 50 frames)
+
+
+class BoxKalman:
+    """Constant-velocity Kalman filter on (cx, cy, w, h) in model-input pixels."""
+
+    def __init__(self, box):
+        self.x = np.r_[box, 0., 0.]
+        size = max(4., float(np.sqrt(box[2]*box[3])))
+        self.P = np.diag([size, size, size, size, 4*size, 4*size])**2 / 4
+        self.F = np.eye(6)
+        self.F[0, 4] = self.F[1, 5] = 1
+        self.H = np.eye(4, 6)
+        self.updates = 1
+
+    def predict(self):
+        size = max(4., float(np.sqrt(max(self.x[2], 1)*max(self.x[3], 1))))
+        q = np.r_[[.05*size]*4, [.1*size]*2]**2
+        self.x = self.F @ self.x
+        self.P = self.F @ self.P @ self.F.T + np.diag(q)
+        return self.x[:4]
+
+    def update(self, box):
+        size = max(4., float(np.sqrt(box[2]*box[3])))
+        R = np.diag([.1*size]*4)**2
+        y = np.asarray(box) - self.H @ self.x
+        S = self.H @ self.P @ self.H.T + R
+        K = self.P @ self.H.T @ np.linalg.inv(S)
+        self.x = self.x + K @ y
+        self.P = (np.eye(6) - K @ self.H) @ self.P
+        self.updates += 1
+
+    @property
+    def center(self):
+        return self.x[:2]
+
+    @property
+    def size(self):
+        return max(2., float(np.sqrt(max(self.x[2], 1)*max(self.x[3], 1))))
+
+
+def cxcywh(masks):
+    """(cx, cy, w, h) of boolean masks (N,H,W) as a numpy array; empty masks give zeros."""
+    rows = mask_boxes(masks[:, None].float()-.5)
+    return np.array([[x+w/2, y+h/2, w, h] if v else [0, 0, 0, 0] for v, x, y, w, h in rows],
+                    dtype=float).reshape(-1, 4)
 
 
 def mask_overlap(left, right):
@@ -172,15 +232,47 @@ def encode_observations(model, index, features, masks, count):
                        maskmem_pos_enc=encoding, obj_ptr=encoded["obj_ptr"][row:row+1].clone())
 
 
+KF_DRIFT = 2.        # memory prediction further than this many target sizes from the KF: drift
+KF_GATE = 2.         # re-association gate in target sizes (grows with time unseen)
+
+
+def kf_stage(tracks, candidates, observed, assignments, index, counters):
+    """Associate still-unassigned observations to unassigned tracks by Kalman-predicted boxes."""
+    taken = set(assignments.values())
+    free_t = [t for t in candidates if t not in taken]
+    free_o = [j for j in range(len(observed)) if j not in assignments]
+    if not free_t or not free_o:
+        return
+    ob = cxcywh(observed[free_o])
+    cost = np.full((len(free_t), len(free_o)), np.inf)
+    for a, tid in enumerate(free_t):
+        kf = tracks[tid].kf
+        unseen = index - tracks[tid].last_seen
+        gate = KF_GATE*kf.size*(1 + .1*min(unseen, 30))
+        osize = np.sqrt(np.maximum(ob[:, 2]*ob[:, 3], 1))
+        ratio = osize/kf.size
+        dist = np.linalg.norm(ob[:, :2] - kf.center, axis=1)
+        ok = (dist <= gate) & (ratio > .5) & (ratio < 2)
+        cost[a, ok] = dist[ok]/gate
+    valid = np.isfinite(cost)
+    if not valid.any():
+        return
+    r, c = linear_sum_assignment(np.where(valid, 2 - np.where(valid, cost, 0), 0), maximize=True)
+    for a, b in zip(r, c):
+        if valid[a, b]:
+            assignments[free_o[b]] = free_t[a]
+            counters["kf_reassoc"] += 1
+
+
 def track_video(model, frames, grid, quality, max_frames, prediction, decoder=None,
-                score_mode="iou", diagnostics=False, fixes=()):
+                score_mode="iou", diagnostics=False, fixes=(), max_misses=MAX_MISSES, box_head=None):
     tracks = {}
     next_id = 1
     count = min(max_frames, len(frames)) if max_frames else len(frames)
     started = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
     births = []
-    counters = dict(dedup=0, stage2=0, suppressed=0, merged=0)
+    counters = dict(dedup=0, stage2=0, suppressed=0, merged=0, kf_reassoc=0, kf_drift=0)
     births_at, last_seen = {}, {}
     partial = prediction.with_suffix(".partial")
     keep_window = max(model.num_maskmem * model.memory_temporal_stride_for_eval,
@@ -195,7 +287,10 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
             _, *features = model._prepare_backbone_features(model.forward_image(image))
             observed = decode_detections(model, features[0], features[2], grid, quality,
                                          decoder=(decoder or (None, None))[0], score_mode=score_mode,
-                                         prompt_encoder=(decoder or (None, None))[1])
+                                         prompt_encoder=(decoder or (None, None))[1], box_head=box_head)
+            refined = None
+            if box_head is not None:
+                observed, refined = observed
             if "dedup" in fixes and len(observed) > 1:
                 # Observations arrive sorted by score (NMS order). Drop a candidate whose mask
                 # is mostly inside a higher-scored one: box NMS at 0.5 misses these on ~10 px
@@ -207,21 +302,44 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
                         keep.append(j)
                 counters["dedup"] += len(observed) - len(keep)
                 observed = observed[keep]
-            active_ids = list(tracks)
+                refined = refined[keep] if refined is not None else None
+            if "kf" in fixes:
+                for track in tracks.values():
+                    track.kf.predict()
+            active_ids = [t for t in tracks if index-tracks[t].last_seen < MAX_MISSES]
+            lost_ids = [t for t in tracks if index-tracks[t].last_seen >= MAX_MISSES]
             assignments = {}
             track_rows = []
             merged = []
             suppressed = set()
-            if active_ids and (len(observed) or diag or "merge" in fixes):
+            if active_ids and (len(observed) or diag or "merge" in fixes or "kf" in fixes):
                 outs = [predict_track(model, index, features, tracks[tid].outputs, count)
                         for tid in active_ids]
                 predicted = torch.cat([o["pred_masks_high_res"][:, 0] > 0 for o in outs])
                 all_ids, all_predicted, all_outs = active_ids, predicted, outs
-                if "merge" in fixes and len(active_ids) > 1:
-                    # Duplicate tracks: keep the older (lower id = born earlier), delete the other.
+                if "kf" in fixes:
+                    # Drift suppression: a memory prediction far from the Kalman prediction
+                    # (after the filter has a velocity estimate) is not trusted for association.
+                    boxes_p = cxcywh(predicted)
+                    for i, tid in enumerate(active_ids):
+                        kf = tracks[tid].kf
+                        if kf.updates >= 3 and boxes_p[i, 2] > 0:
+                            dist = np.linalg.norm(boxes_p[i, :2] - kf.center)
+                            if dist > max(KF_DRIFT*kf.size, 6.):
+                                predicted[i] = False
+                                counters["kf_drift"] += 1
+                if ("merge" in fixes or "merge_obs" in fixes) and len(active_ids) > 1:
+                    # Duplicate tracks: keep one, delete the other. "merge" keeps the older
+                    # (lower id); "merge_obs" keeps the one whose prediction best matches an
+                    # observation this frame (older wins ties / when nothing is observed).
                     tiou, _ = mask_overlap(predicted, predicted)
+                    order = np.argsort(active_ids)
+                    if "merge_obs" in fixes and len(observed):
+                        fit = mask_overlap(predicted, observed)[0].max(1)
+                        order = sorted(range(len(active_ids)), key=lambda i: (-round(float(fit[i]), 3),
+                                                                               active_ids[i]))
                     alive = []
-                    for i in np.argsort(active_ids):
+                    for i in order:
                         i = int(i)
                         if not predicted[i].any() or all(tiou[i, k] < MERGE_IOU for k in alive):
                             alive.append(i)
@@ -259,6 +377,8 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
                                 if ok[a, b]:
                                     assignments[free_o[b]] = active_ids[free_t[a]]
                                     counters["stage2"] += 1
+                    if "kf" in fixes:
+                        kf_stage(tracks, active_ids + lost_ids, observed, assignments, index, counters)
                     if "suppress" in fixes:
                         # An unassigned observation lying on a live track's prediction is a
                         # duplicate of that target: no new track, no output box.
@@ -266,10 +386,12 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
                             if j not in assignments and (iomin[:, j] >= OVERLAP_IOMIN).any():
                                 suppressed.add(j)
                         counters["suppressed"] += len(suppressed)
+                elif len(observed) and "kf" in fixes and lost_ids:
+                    kf_stage(tracks, lost_ids, observed, assignments, index, counters)
                 if diag:
                     # Log every track that predicted this frame (merged ones show assigned=-1).
                     active_ids, predicted, outs = all_ids, all_predicted, all_outs
-                    pairs = [(active_ids.index(t), j) for j, t in assignments.items()]
+                    pairs = [(active_ids.index(t), j) for j, t in assignments.items() if t in active_ids]
                     if len(observed) and len(active_ids):
                         iou, _ = mask_overlap(predicted, observed)
                     # Per live track: memory-predicted box (original pixels), object score,
@@ -285,10 +407,17 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
                             round(float(outs[i]["object_score_logits"].float().item()), 3),
                             best, round(float(iou[i, best]), 4) if best >= 0 else 0.0,
                             assigned.get(i, -1)])
+            if not active_ids and lost_ids and len(observed) and "kf" in fixes:
+                kf_stage(tracks, lost_ids, observed, assignments, index, counters)
             if suppressed:
                 kept = [j for j in range(len(observed)) if j not in suppressed]
                 assignments = {kept.index(j): t for j, t in assignments.items() if j not in suppressed}
                 observed = observed[kept]
+                refined = refined[kept] if refined is not None else None
+            obs_boxes = cxcywh(observed) if len(observed) else None
+            if refined is not None and len(observed):
+                r = refined.cpu().numpy()
+                obs_boxes = np.c_[(r[:, :2] + r[:, 2:])/2, r[:, 2:] - r[:, :2]]
             updates = encode_observations(model, index, features, observed, count) if len(observed) else ()
             for observation, updated in enumerate(updates):
                 track_id = assignments.get(observation)
@@ -297,23 +426,29 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
                     track_id = next_id
                     next_id += 1
                     tracks[track_id] = Track(index)
+                    if "kf" in fixes:
+                        tracks[track_id].kf = BoxKalman(obs_boxes[observation])
                     births.append((frame, track_id))
                     births_at[track_id] = index
                 track = tracks[track_id]
                 key = "cond_frame_outputs" if new else "non_cond_frame_outputs"
                 track.outputs[key][index] = updated
+                if "kf" in fixes and not new:
+                    track.kf.update(obs_boxes[observation])
                 track.last_seen = index
                 last_seen[track_id] = index
                 assignments[observation] = track_id
             deleted = []
             for track_id, track in list(tracks.items()):
-                if index-track.last_seen >= MAX_MISSES:
+                if index-track.last_seen >= max_misses:
                     del tracks[track_id]
                     deleted.append(track_id)
                 else:
                     track.outputs["non_cond_frame_outputs"].pop(index-keep_window, None)
             # Return predictions to the original, anisotropically resized frame coordinates.
             boxes = mask_boxes(observed[:, None].float()-.5) if len(observed) else []
+            if refined is not None and len(observed):
+                boxes = [(1, x0, y0, x1-x0, y1-y0) for x0, y0, x1, y1 in refined.cpu().tolist()]
             for j, (_, x, y, w, h) in enumerate(boxes):
                 writer.writerow((frame, assignments[j], x*sx, y*sy, w*sx, h*sy, 1, -1, -1, -1))
             if diag:
@@ -352,6 +487,10 @@ def main():
     parser.add_argument("--fix", nargs="*", choices=FIXES, default=[],
                         help="association fixes: dedup/stage2/suppress (no duplicate births), "
                              "merge (duplicate tracks), age (tie-break to older tracks)")
+    parser.add_argument("--box-head", type=Path, help="box_head.py checkpoint for box refinement")
+    parser.add_argument("--max-misses", type=int, default=MAX_MISSES,
+                        help="delete a track after this many unassigned frames (memory prediction "
+                             "stops after MAX_MISSES; with --fix kf only the Kalman state is kept)")
     parser.add_argument("--diagnostics", action="store_true",
                         help="Write per-frame track/association diagnostics (*.diag.jsonl)")
     args = parser.parse_args()
@@ -376,6 +515,13 @@ def main():
         config.update(decoder=str(args.decoder), score=args.score)
     if args.fix:
         config.update(fix=sorted(args.fix))
+    if args.max_misses != MAX_MISSES:
+        config.update(max_misses=args.max_misses)
+    box_head = None
+    if args.box_head:
+        from box_head import load_box_head
+        box_head = load_box_head(args.box_head, model.device)
+        config.update(box_head=str(args.box_head))
     manifest = args.out / "settings.json"
     if manifest.exists() and json.loads(manifest.read_text(encoding="utf-8")) != config:
         raise ValueError(f"Existing settings differ: {manifest}")
@@ -388,7 +534,8 @@ def main():
             frames = PngFrames(args.data / "TrainFrames" / name, model.image_size)
             print(f"Running {name}: {len(frames)} frames", flush=True)
             result = track_video(model, frames, grid, args.quality, args.max_frames, destination,
-                                 decoder, args.score, args.diagnostics, tuple(args.fix))
+                                 decoder, args.score, args.diagnostics, tuple(args.fix),
+                                 args.max_misses, box_head)
             print(json.dumps({**result, "births": len(result["births"])}), flush=True)
 
 
