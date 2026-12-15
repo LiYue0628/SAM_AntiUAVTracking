@@ -1,0 +1,8 @@
+﻿decoder,score,threshold,frames,GT,Pred,TP,precision,recall,F1,decode_ms_per_frame
+weights/ft512_decoder_20261128+weights/box_head_20261202,iou_obj,0.15,307,8343,29872,7225,0.2419,0.866,0.3781,1276.3
+weights/ft512_decoder_20261128+weights/box_head_20261202,iou_obj,0.25,307,8343,26175,7198,0.275,0.8628,0.4171,1276.3
+weights/ft512_decoder_20261128+weights/box_head_20261202,iou_obj,0.35,307,8343,21661,7087,0.3272,0.8495,0.4724,1276.3
+weights/ft512_decoder_20261128+weights/box_head_20261202,iou_obj,0.45,307,8343,17108,6968,0.4073,0.8352,0.5476,1276.3
+weights/ft512_decoder_20261128+weights/box_head_20261202,iou_obj,0.55,307,8343,12499,6704,0.5364,0.8035,0.6433,1276.3
+weights/ft512_decoder_20261128+weights/box_head_20261202,iou_obj,0.65,307,8343,6299,4972,0.7893,0.5959,0.6791,1276.3
+weights/ft512_decoder_20261128+weights/box_head_20261202,iou_obj,0.75,307,8343,2390,2324,0.9724,0.2786,0.4331,1276.3

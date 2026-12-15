@@ -101,6 +101,25 @@ def decode_detections(model, vision, sizes, grid, quality, decoder=None, score_m
     return result(masks[kept], scores[kept], refined)
 
 
+def bright_spot_prompts(image, k=256, kernel=15, radius=4):
+    """Infrared prior: point prompts at the strongest local maxima of a white top-hat.
+
+    Small UAVs are compact hot spots; a grayscale opening with a `kernel`-pixel window removes
+    them, so image minus opening highlights blobs smaller than the window. Returns (<=k, 2)
+    (x, y) points in model-input pixels, strongest first.
+    """
+    gray = image[:, :3].mean(1, keepdim=True)          # (1,1,H,W); channel normalisation is monotone
+    pad = kernel//2
+    opened = F.max_pool2d(-F.max_pool2d(-gray, kernel, 1, pad), kernel, 1, pad)
+    tophat = (gray - opened)[0, 0]
+    peaks = (tophat == F.max_pool2d(tophat[None, None], 2*radius+1, 1, radius)[0, 0]) & (tophat > 0)
+    ys, xs = peaks.nonzero(as_tuple=True)
+    if not len(xs):
+        return torch.empty((0, 2), device=image.device)
+    top = tophat[ys, xs].topk(min(k, len(xs))).indices
+    return torch.stack((xs[top], ys[top]), 1).float() + .5
+
+
 def load_detection_heads(model, path):
     """Fine-tuned decoder (and prompt encoder) copies used only for candidate detection.
 
@@ -116,11 +135,14 @@ def load_detection_heads(model, path):
     return decoder, prompt
 
 
-FIXES = ("dedup", "stage2", "suppress", "merge", "age", "merge_obs", "kf")
+FIXES = ("dedup", "stage2", "suppress", "merge", "age", "merge_obs", "kf", "low", "motion")
 DEDUP_IOMIN = .5      # observation vs higher-scored observation: same target
 OVERLAP_IOMIN = .3    # observation vs a live track's prediction: belongs to that track
 MERGE_IOU = .5        # two live tracks predicting the same mask: duplicates
 AGE_BONUS = .1        # Hungarian tie-break towards older tracks (saturates at 50 frames)
+MOTION_WEIGHT = .5    # fix "motion": weight of the Kalman agreement term in the Hungarian score
+MOTION_GATE = 3.      # fix "motion": reject pairs this many target sizes from a reliable KF prediction
+LOW_IOMIN = .5        # fix "low": low-score candidate inside a kept observation is a duplicate
 
 
 class BoxKalman:
@@ -191,13 +213,22 @@ def mask_centers(masks):
     return torch.stack((cx, cy), 1).cpu().numpy(), area.sqrt().cpu().numpy()
 
 
-def associate(predicted, observed, ages=None):
+def associate(predicted, observed, ages=None, motion=None):
+    """Mask-IoU Hungarian matching. `motion` = (track centres, track sizes, reliable flags,
+    observation centres) adds a Kalman agreement term and rejects pairs far from a reliable
+    Kalman prediction (round 3, fix "motion")."""
     if not len(predicted) or not len(observed):
         return [], None
     iou, _ = mask_overlap(predicted, observed)
     priority = min(iou.shape) + 2
     valid = iou >= IOU_GATE
     score = priority + iou
+    if motion is not None:
+        centers, sizes, reliable, obs_centers = motion
+        d = np.linalg.norm(centers[:, None] - obs_centers[None], axis=2) / sizes[:, None]
+        agree = np.exp(-.5*d**2)
+        score = score + MOTION_WEIGHT*np.where(reliable[:, None], agree, .5)
+        valid &= ~(reliable[:, None] & (d > MOTION_GATE))
     if ages is not None:
         score = score + AGE_BONUS*np.minimum(np.asarray(ages, dtype=float), 50)[:, None]/50
     rows, cols = linear_sum_assignment(np.where(valid, score, 0), maximize=True)
@@ -264,15 +295,59 @@ def kf_stage(tracks, candidates, observed, assignments, index, counters):
             counters["kf_reassoc"] += 1
 
 
+def low_stage(tracks, live_ids, live_pred, lost_ids, observed, refined, low_obs, low_ref,
+              assignments, index, fixes, counters):
+    """Fix "low": let low-score candidates extend tracks left unassigned (never start tracks).
+
+    Live tracks match by predicted-mask overlap (IoU >= gate or IoMin >= 0.3); then, with "kf",
+    remaining live and coasting tracks match by Kalman-predicted centre (kf_stage). Matched
+    candidates are appended to `observed` (and `refined`) and recorded in `assignments`.
+    """
+    if len(observed):
+        _, iomin = mask_overlap(low_obs, observed)
+        keep = ~(iomin >= LOW_IOMIN).any(1)
+        low_obs = low_obs[keep]
+        low_ref = low_ref[keep] if low_ref is not None else None
+    if not len(low_obs):
+        return observed, refined
+    taken = set(assignments.values())
+    matched = {}
+    free = [i for i, t in enumerate(live_ids) if t not in taken and t in tracks]
+    if free and live_pred is not None:
+        iou, iomin = mask_overlap(live_pred[free], low_obs)
+        ok = (iou >= IOU_GATE) | (iomin >= OVERLAP_IOMIN)
+        ok &= live_pred[free].flatten(1).any(1).cpu().numpy()[:, None]
+        if ok.any():
+            r, c = linear_sum_assignment(np.where(ok, 1 + iou + iomin, 0), maximize=True)
+            matched = {int(b): live_ids[free[a]] for a, b in zip(r, c) if ok[a, b]}
+    if "kf" in fixes:
+        rest = [t for t in live_ids + lost_ids if t in tracks and t not in taken
+                and t not in matched.values()]
+        kf_stage(tracks, rest, low_obs, matched, index, counters)
+    if not matched:
+        return observed, refined
+    picks = sorted(matched)
+    base = len(observed)
+    for k, j in enumerate(picks):
+        assignments[base + k] = matched[j]
+    counters["low"] += len(picks)
+    observed = torch.cat((observed, low_obs[picks]))
+    if refined is not None:
+        refined = torch.cat((refined, low_ref[picks]))
+    return observed, refined
+
+
 def track_video(model, frames, grid, quality, max_frames, prediction, decoder=None,
-                score_mode="iou", diagnostics=False, fixes=(), max_misses=MAX_MISSES, box_head=None):
+                score_mode="iou", diagnostics=False, fixes=(), max_misses=MAX_MISSES, box_head=None,
+                prompts=(), spot_k=256, low_quality=None):
     tracks = {}
     next_id = 1
     count = min(max_frames, len(frames)) if max_frames else len(frames)
     started = time.perf_counter()
     torch.cuda.reset_peak_memory_stats()
     births = []
-    counters = dict(dedup=0, stage2=0, suppressed=0, merged=0, kf_reassoc=0, kf_drift=0)
+    counters = dict(dedup=0, stage2=0, suppressed=0, merged=0, kf_reassoc=0, kf_drift=0, low=0)
+    use_low = "low" in fixes and low_quality is not None and low_quality < quality
     births_at, last_seen = {}, {}
     partial = prediction.with_suffix(".partial")
     keep_window = max(model.num_maskmem * model.memory_temporal_stride_for_eval,
@@ -285,12 +360,32 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
             frame = int(frames.paths[index].stem)
             image = frames[index][None].to(device=model.device, dtype=torch.float32)
             _, *features = model._prepare_backbone_features(model.forward_image(image))
-            observed = decode_detections(model, features[0], features[2], grid, quality,
-                                         decoder=(decoder or (None, None))[0], score_mode=score_mode,
-                                         prompt_encoder=(decoder or (None, None))[1], box_head=box_head)
-            refined = None
-            if box_head is not None:
-                observed, refined = observed
+            points = [grid]
+            if "spots" in prompts:
+                points.append(bright_spot_prompts(image, spot_k))
+            if "tracks" in prompts:
+                # One prompt at each Kalman one-step prediction (live and coasting tracks), so a
+                # target that already has a track is always prompted even between grid points.
+                guides = [t.kf.x[:2] + t.kf.x[4:6] for t in tracks.values() if t.kf is not None]
+                if guides:
+                    points.append(torch.tensor(np.array(guides), dtype=torch.float32, device=grid.device)
+                                  .clamp(0, model.image_size - 1))
+            prompt_points = torch.cat(points) if len(points) > 1 else grid
+            out = decode_detections(model, features[0], features[2], prompt_points,
+                                    low_quality if use_low else quality,
+                                    decoder=(decoder or (None, None))[0], score_mode=score_mode,
+                                    prompt_encoder=(decoder or (None, None))[1], box_head=box_head,
+                                    return_scores=True)
+            observed, scores = out[:2]
+            refined = out[2] if box_head is not None else None
+            low_obs = low_ref = None
+            if use_low:
+                # ByteTrack-style split: low-score candidates may only extend existing tracks.
+                high = scores >= quality
+                low_obs = observed[~high]
+                low_ref = refined[~high] if refined is not None else None
+                observed = observed[high]
+                refined = refined[high] if refined is not None else None
             if "dedup" in fixes and len(observed) > 1:
                 # Observations arrive sorted by score (NMS order). Drop a candidate whose mask
                 # is mostly inside a higher-scored one: box NMS at 0.5 misses these on ~10 px
@@ -309,6 +404,7 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
             active_ids = [t for t in tracks if index-tracks[t].last_seen < MAX_MISSES]
             lost_ids = [t for t in tracks if index-tracks[t].last_seen >= MAX_MISSES]
             assignments = {}
+            live_ids, live_pred = [], None
             track_rows = []
             merged = []
             suppressed = set()
@@ -352,9 +448,15 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
                     active_ids = [active_ids[i] for i in alive]
                     predicted = predicted[alive]
                 ages = [index - births_at.get(tid, index) for tid in active_ids] if "age" in fixes else None
-                pairs, iou = (associate(predicted, observed, ages)
+                motion = None
+                if "motion" in fixes and "kf" in fixes and len(observed) and len(active_ids):
+                    kfs = [tracks[t].kf for t in active_ids]
+                    motion = (np.array([k.center for k in kfs]), np.array([k.size for k in kfs]),
+                              np.array([k.updates >= 3 for k in kfs]), mask_centers(observed)[0])
+                pairs, iou = (associate(predicted, observed, ages, motion)
                               if len(observed) and len(active_ids) else ([], None))
                 assignments = {j: active_ids[i] for i, j in pairs}
+                live_ids, live_pred = list(active_ids), predicted
                 if len(observed) and len(active_ids) and ({"stage2", "suppress"} & set(fixes)):
                     _, iomin = mask_overlap(predicted, observed)
                     taken = {a for a, _ in pairs}
@@ -414,6 +516,9 @@ def track_video(model, frames, grid, quality, max_frames, prediction, decoder=No
                 assignments = {kept.index(j): t for j, t in assignments.items() if j not in suppressed}
                 observed = observed[kept]
                 refined = refined[kept] if refined is not None else None
+            if use_low and len(low_obs):
+                observed, refined = low_stage(tracks, live_ids, live_pred, lost_ids, observed, refined,
+                                              low_obs, low_ref, assignments, index, fixes, counters)
             obs_boxes = cxcywh(observed) if len(observed) else None
             if refined is not None and len(observed):
                 r = refined.cpu().numpy()
@@ -488,6 +593,12 @@ def main():
                         help="association fixes: dedup/stage2/suppress (no duplicate births), "
                              "merge (duplicate tracks), age (tie-break to older tracks)")
     parser.add_argument("--box-head", type=Path, help="box_head.py checkpoint for box refinement")
+    parser.add_argument("--prompts", nargs="*", choices=("spots", "tracks"), default=[],
+                        help="extra point prompts besides the grid: infrared top-hat bright spots and/or "
+                             "Kalman-predicted track centres (needs --fix kf)")
+    parser.add_argument("--spot-k", type=int, default=256, help="max bright-spot prompts per frame")
+    parser.add_argument("--low-quality", type=float, default=.35,
+                        help='fix "low": candidates in [low-quality, quality) only extend existing tracks')
     parser.add_argument("--max-misses", type=int, default=MAX_MISSES,
                         help="delete a track after this many unassigned frames (memory prediction "
                              "stops after MAX_MISSES; with --fix kf only the Kalman state is kept)")
@@ -517,6 +628,12 @@ def main():
         config.update(fix=sorted(args.fix))
     if args.max_misses != MAX_MISSES:
         config.update(max_misses=args.max_misses)
+    if args.prompts:
+        config.update(prompts=sorted(args.prompts), spot_k=args.spot_k)
+    if "low" in args.fix:
+        config.update(low_quality=args.low_quality)
+    if "motion" in args.fix:
+        config.update(motion_weight=MOTION_WEIGHT, motion_gate=MOTION_GATE)
     box_head = None
     if args.box_head:
         from box_head import load_box_head
@@ -535,7 +652,8 @@ def main():
             print(f"Running {name}: {len(frames)} frames", flush=True)
             result = track_video(model, frames, grid, args.quality, args.max_frames, destination,
                                  decoder, args.score, args.diagnostics, tuple(args.fix),
-                                 args.max_misses, box_head)
+                                 args.max_misses, box_head, tuple(args.prompts), args.spot_k,
+                                 args.low_quality)
             print(json.dumps({**result, "births": len(result["births"])}), flush=True)
 
 

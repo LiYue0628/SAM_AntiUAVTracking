@@ -16,7 +16,7 @@ import torch
 
 from evaluate import box_iou, geometric_matches
 from run_baseline import ROOT, PngFrames, build_sam2_video_predictor, mask_boxes, read_mot
-from run_discovery import decode_detections, load_detection_heads
+from run_discovery import bright_spot_prompts, decode_detections, load_detection_heads
 
 THRESHOLDS = (.15, .25, .35, .45, .55, .65, .75)
 
@@ -33,6 +33,11 @@ def main():
     parser.add_argument("--floor", type=float, default=.1)
     parser.add_argument("--box-head", type=Path, nargs="*", default=[],
                         help="box_head.py checkpoints; each is evaluated with the last --decoder")
+    parser.add_argument("--prompts", nargs="*", choices=("spots",), default=[],
+                        help="extra infrared bright-spot prompts on top of the grid")
+    parser.add_argument("--spot-k", type=int, default=128)
+    parser.add_argument("--last-only", action="store_true",
+                        help="evaluate only the last configuration (e.g. fine-tuned decoder + box head)")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = True
     model = build_sam2_video_predictor(
@@ -50,6 +55,8 @@ def main():
         for path in args.box_head:
             configs.append((f"{configs[-1][0]}+{path.parent.name}/{path.stem}", configs[-1][1], configs[-1][2],
                             "iou_obj", load_box_head(path, model.device)))
+    if args.last_only:
+        configs = configs[-1:]
     counts = {(name, mode, t): [0, 0, 0] for name, _, _, mode, _ in configs for t in THRESHOLDS}
     seconds = {(name, mode): 0. for name, _, _, mode, _ in configs}
     frames_used = 0
@@ -63,10 +70,13 @@ def main():
                 image = frames[index][None].to(device=model.device, dtype=torch.float32)
                 _, *features = model._prepare_backbone_features(model.forward_image(image))
                 frames_used += 1
+                points = grid
+                if "spots" in args.prompts:
+                    points = torch.cat((grid, bright_spot_prompts(image, args.spot_k)))
                 for name, decoder, prompt, mode, head in configs:
                     torch.cuda.synchronize()
                     started = time.perf_counter()
-                    out = decode_detections(model, features[0], features[2], grid, args.floor,
+                    out = decode_detections(model, features[0], features[2], points, args.floor,
                                             decoder, mode, prompt, return_scores=True, box_head=head)
                     masks, scores = out[:2]
                     torch.cuda.synchronize()
