@@ -29,6 +29,38 @@
 | **+ 第三轮：红外亮点与轨迹引导提示（最终在线配置）** | **53.4** | **53.6** | **54.4** | **67.2** | **60.7** |
 | + 离线后处理（可选） | 53.9 | 53.9 | 55.1 | 67.9 | 61.3 |
 
+## 可视化界面与演示
+
+本项目提供了自包含的离线交互式可视化界面，并以测试集密集序列 `MultiUAV-115`（750 帧，平均每帧 30.9 个目标）制作了并排对比演示视频与动图。
+
+![MultiUAV-115 跟踪效果对比演示](assets/demo_MultiUAV-115.gif)
+
+- **完整演示视频（1080p 级清晰度，12 FPS，15 秒）：** [`assets/demo_MultiUAV-115.mp4`](assets/demo_MultiUAV-115.mp4)（左侧为预训练 SAM 2.1 基线，右侧为第三轮最终在线配置，底部同步展示 750 帧的标注目标数与命中数曲线）。
+- **交互式可视化界面（单文件离线版，13.6 MiB）：** [`docs/demo/MultiUAV-115.html`](docs/demo/MultiUAV-115.html)，下载后用任意现代浏览器直接打开即可，无需联网或启动后端服务。
+  - 若仓库在 Settings → Pages 中开启 `main / docs`，即可直接在线访问：`https://liyue0628.github.io/SAM_AntiUAVTracking/demo/MultiUAV-115.html`。
+
+**交互式界面截图**
+
+![交互式可视化界面截图](assets/viewer_ui.png)
+
+**主要交互功能**
+
+- **三版本结果切换：** 一键在「最终配置（在线）」「第一轮配置」「预训练 SAM 2.1」之间切换对比。
+- **播放与逐帧控制：** 支持播放/暂停、5/12/25 FPS 变速、进度条拖动、键盘空格与左右方向键逐帧步进。
+- **视图缩放与平移：** 滚轮支持 1×–12× 缩放，拖动平移，双击复位。
+- **图层开关与单轨迹聚焦：** 可独立开关跟踪框、ID 编号、最近 30 帧轨迹、GT 标注框和「只标出误检」模式；点击画面中任意目标框可单独高亮该轨迹并查看起止帧与总帧数。
+- **同步统计曲线：** 底部曲线展示全序列标注目标数（灰线）与命中数（黄线），点击曲线任意位置即可跳转。
+
+**`MultiUAV-115` 序列三版本定量对比**（750 帧，23212 个 GT 框，全部 GT 轨迹参与评分）
+
+| 方法 | HOTA | DetA | AssA | IDF1 | MOTA | 精确率 | 召回率 | IDSW |
+|---|---|---|---|---|---|---|---|---|
+| 预训练 SAM 2.1 | 11.9 | 41.4 | 3.5 | 9.5 | 13.6 | 64.6% | 87.6% | 6044 |
+| 第一轮配置 | 46.0 | 73.1 | 29.0 | 52.2 | 93.8 | 98.6% | 95.8% | 142 |
+| **最终配置（在线）** | **55.5** | **77.0** | **40.2** | **61.7** | **96.7** | **99.6%** | **97.5%** | **87** |
+
+> 说明：`MultiUAV-115` 是目标较密集的典型序列，最终配置在该序列上的 HOTA（55.5）略高于测试集 20 个序列的平均值（50.8），不代表 `2xx` 系列困难序列（29.6–37.6）的表现。
+
 ## 方法
 
 ```
@@ -111,6 +143,15 @@ python experiments/sam21_tiny/evaluate_discovery.py --data <数据目录> --out 
 # 4. 可选：离线后处理后再评测
 python experiments/sam21_tiny/postprocess_tracks.py --pred <输出目录>\predictions --out <离线目录>\predictions --max-gap 8 --min-length 20
 python experiments/sam21_tiny/evaluate_discovery.py --data <数据目录> --out <离线目录>
+
+# 5. 生成交互式可视化界面与对比演示视频 / 动图
+python experiments/sam21_tiny/build_viewer.py --data <数据目录> --sequence MultiUAV-115 `
+  --pred "最终配置（在线）=<最终输出>\predictions" `
+  --pred "第一轮配置=<第一轮输出>\predictions" `
+  --pred "预训练 SAM 2.1=<基线输出>\predictions" `
+  --out docs/demo/MultiUAV-115.html
+python experiments/sam21_tiny/make_demo_video.py --html docs/demo/MultiUAV-115.html `
+  --mp4 assets/demo_MultiUAV-115.mp4 --gif assets/demo_MultiUAV-115.gif
 ```
 
 - 测试集一键运行：`run_test_round3.ps1`。
@@ -132,8 +173,13 @@ experiments/sam21_tiny/
   duplicate_stats.py                   重复轨迹统计
   visualize.py                         静态图表与对照样例
   build_viewer.py, viewer_template.html  生成可播放的单文件网页演示
+  make_demo_video.py                   从网页演示导出并排对比视频与 GIF
   weights/                             微调解码器与框回归头权重
   results/                             各次实验的指标汇总
+
+docs/demo/MultiUAV-115.html            自包含离线交互式可视化界面（750 帧）
+assets/demo_MultiUAV-115.{gif,mp4}     MultiUAV-115 并排对比演示动图与视频
+assets/viewer_ui.png                   交互式可视化界面截图
 ```
 
 ## 版本记录
@@ -146,6 +192,7 @@ experiments/sam21_tiny/
 | 2026-12-03 | 第二轮：框回归头、卡尔曼、按观测合并，验证集 HOTA 51.4 |
 | 2026-12-15 | 第三轮：亮点提示、轨迹引导提示、离线后处理，验证集 HOTA 53.4（离线 53.9） |
 | 2026-12-16 | 最终配置的测试集评估：HOTA 50.8（离线 51.3） |
+| 2026-12-28 | 上传交互式可视化界面（`docs/demo/MultiUAV-115.html`），制作演示视频与动图并展示于 README |
 
 ## 局限
 
